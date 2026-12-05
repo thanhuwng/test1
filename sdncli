@@ -1,0 +1,252 @@
+import yaml
+import time
+import random
+from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
+from concurrent.futures import ThreadPoolExecutor, as_completed
+# from concurrent.futures import as_completed
+from cmd import Cmd
+import datetime
+import pexpect
+import traceback
+import getpass
+import argparse
+
+THREAD_LIMIT = 50
+
+def create_pexpect_session(hostname, username, password, vendor) -> Dict:
+    try:
+        time.sleep(0.1 * random.randint(1, 2))
+        # child = pexpect.spawn("ssh -o KexAlgorithms=+diffie-hellman-group-exchange-sha1 \
+        #                 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no -o PreferredAuthentications=password "
+        #                 + hostname + " -l " + username,
+        #                 timeout=None)
+        child = pexpect.spawn("ssh -o KexAlgorithms=+diffie-hellman-group-exchange-sha1 -o HostKeyAlgorithms=+ssh-rsa \
+                        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no "
+                        + hostname + " -l " + username,
+                        timeout=None)        
+        i = child.expect(["password: ", "Password:", pexpect.EOF], timeout=15)
+        if i == 0:
+            child.sendline(password)
+            child.logfile = open("pexpect_log.log", 'ab')
+            j = child.expect([r"# ", r"#", r"> ", r"\$ ", pexpect.EOF], timeout=15)
+            if j == 0: # nokia / calix
+                if vendor == 'calix':
+                    child.sendline("terminal screen-length 0")
+                    child.expect(["# ", pexpect.EOF], timeout=15)
+                else:
+                    child.sendline("environment no more")
+                    child.expect(["# ", pexpect.EOF], timeout=15)
+            if j == 1: # cisco
+                child.sendline("term len 0")
+                child.expect(["#", pexpect.EOF], timeout=15)
+            if j == 2: # juniper
+                child.sendline("set cli terminal xterm")
+                child.expect(["> ", pexpect.EOF], timeout=15)
+                child.sendline("set cli screen-width 200")
+                child.expect(["> ", pexpect.EOF], timeout=15)                          
+                pass
+            if j == 3:
+                pass
+        elif i == 1:
+            child.sendline(password)
+            child.logfile = open("pexpect_log.log", 'ab')
+            j = child.expect([r"# ", r"#", r"> ", r"\$ ", pexpect.EOF], timeout=15)
+            if j == 0: # nokia / calix
+                if vendor == 'calix':
+                    child.sendline("terminal screen-length")
+                    child.expect(["# ", pexpect.EOF], timeout=15)
+                else:
+                    child.sendline("environment no more")
+                    child.expect(["# ", pexpect.EOF], timeout=15)
+            if j == 1: # cisco
+                child.sendline("term len 0")
+                child.expect(["#", pexpect.EOF], timeout=15)
+            if j == 2: # juniper
+                child.sendline("set cli terminal xterm")
+                child.expect(["> ", pexpect.EOF], timeout=15)
+                child.sendline("set cli screen-width 200")
+                child.expect(["> ", pexpect.EOF], timeout=15)                          
+                pass
+            if j == 3:
+                pass        
+        elif i == 2:
+            print(host + " - SSH to device - Encounter issue")
+            child.close()
+            return {'hostname': hostname, 'failed': True, 'child': None}                 
+        return {'hostname': hostname, 'failed': False, 'child': child}
+    except Exception:
+        return {'hostname': hostname, 'failed': True, 'child': None}    
+
+def run_single_pexpect_session(hostname, child, command, vendor):
+    try:
+        if vendor == 'nokia' or vendor == 'calix':
+            x = child.sendline(command)
+            child.expect(["# ", pexpect.EOF], timeout=15)
+            output = child.before.decode('utf-8')    
+            output += child.match.group(0).decode('utf-8')    
+        elif vendor == 'cisco':
+            x = child.sendline(command)
+            # pattern = ["#", "\$ ", "no\]: ", pexpect.EOF]
+            id = child.expect([r"#", r"\$ ", r"no\]: ", pexpect.EOF], timeout=150)
+            output = child.before.decode('utf-8')
+            output += child.match.group(0).decode('utf-8')
+        elif vendor == 'opengear':
+            x = child.sendline(command)
+            child.expect([r"\$ ", r"# ", pexpect.EOF], timeout=150)
+            output = child.before.decode('utf-8')            
+        elif vendor == 'juniper':
+            x = child.sendline(command + ' | no-more')
+            x = child.expect([r"\{master\:0\}.*> ", r"\{master\:0\}.*# ", r"\{master\}.*> ", r"\{master\}.*# ",r"\{backup\}.*> ", r"\{backup\}.*# ", r".*> ", r".*# ", pexpect.EOF], timeout=300)
+            output = child.before.decode('utf-8')
+            output += child.match.group(0).decode('utf-8')
+
+        if vendor == 'juniper':
+            if 'unknown command' in output:
+                print(child.before.decode('utf-8'))
+                return {'hostname': hostname, 'failed': True, 'result': None}
+        return {'hostname': hostname, 'failed': False, 'result': output}
+    except:
+        return {'hostname': hostname, 'failed': True, 'result': None}
+        print(child.before.decode('utf-8'))
+
+class sdn_cli_prompt_new(Cmd):
+    prompt = 'sdn_cli> '
+    intro = "Welcome to sdn_cli! Type ? to list command" \
+            "s"
+
+    def __init__(self, device_list: List, username: str, password: str, vendor:str):
+        self.list_childs = []
+        self.vendor = vendor
+        print("List of target devices")
+        for item in device_list[vendor]:
+            name = item.split('.', 1)
+            if name[1] == 'network.cityfibre.com':
+                print("\t" + name[0])
+            else:
+                print("\t" + item)
+        print(datetime.datetime.now(datetime.UTC))
+        print("Connecting to devices on SSH..")
+        futures = []
+        with ThreadPoolExecutor(max_workers=THREAD_LIMIT) as executor:
+            for hostname in device_list[vendor]:
+                future = executor.submit(create_pexpect_session, hostname, username, password, vendor)
+                futures.append(future)
+
+        # for future in as_completed(futures):
+        for future in futures:
+            result = future.result()
+            if result['failed']:
+                name = result['hostname'].split('.', 1)
+                print(name)
+                if name[1] == 'network.cityfibre.com':
+                    print("\t" + name[0] + " - SSH session fail")
+                else:
+                    print("\t" + result['hostname'] + " - SSH session fail")
+            else:
+                self.list_childs.append({'hostname': result['hostname'], 'child': result['child']})
+
+        print("Finish connecting to devices on SSH")
+        print("List of resulting target devices with successful connectivity")
+        for item in self.list_childs:
+            name = item['hostname'].split('.', 1)
+            if name[1] == 'network.cityfibre.com':
+                print("\t" + name[0])
+            else:
+                print("\t" + item['hostname'])
+        super().__init__()
+
+    def emptyline(self):
+        print("")
+
+    def default(self, inp):
+        if inp == 'x' or inp == 'q':
+            return self.do_exit(inp)
+        print("Invalid command")
+
+    def do_exit(self, inp):
+        print(datetime.datetime.now(datetime.UTC))
+        print("Exit sdn_cli in progress..Disconnecting SSH sessions to devices..")
+        with ThreadPoolExecutor(max_workers=THREAD_LIMIT) as executor:
+            for item in self.list_childs:
+                if item['child']:
+                    executor.submit(item['child'].close)
+        print("Bye")
+        return True
+
+    def do_cmd(self, inp):
+        print(datetime.datetime.now(datetime.UTC))
+        futures = []
+        with ThreadPoolExecutor(max_workers=THREAD_LIMIT) as executor:
+            for item in self.list_childs:
+                future = executor.submit(run_single_pexpect_session, item['hostname'], item['child'], inp, self.vendor)
+                futures.append(future)
+
+        # for future in as_completed(futures):
+        for future in futures:
+            result = future.result()
+            if result['failed']:
+                print("\t" + result['hostname'] + " - Issue during command run")
+            else:
+                name = result['hostname'].split('.',1)
+                if name[1] == 'network.cityfibre.com':
+                    print(name[0])
+                else:
+                    print(result['hostname'])
+                result_lines = result['result'].split("\n")
+                # print(result_lines)
+                for line in result_lines[1:-1]:
+                    print(4 * "\t" + line)
+
+                tabs = 3 * "\t"
+                if self.vendor == 'cisco':
+                    print(f"{tabs}{result_lines[-1]}")
+                elif self.vendor == 'juniper':
+                    print(f"{tabs}{result_lines[-1]}")
+                elif self.vendor == 'nokia':
+                    print(f"{tabs}{result_lines[-1]}")
+
+
+    do_EOF = do_exit
+
+    def help_exit(self):
+        print('Exit the application. Shorthand: x q Ctrl-D.')
+
+    def help_cmd(self):
+        print('Perform a command on all target devices')
+        print("example: 'cmd show ip int br | i Vlan169' will perform 'show ip int br | i Vlan169' on all target devices")
+
+def main():
+    # Load credentials file
+    with open("credentials.yml") as f:
+        credentials = yaml.safe_load(f)
+    # credential_file = open("credentials.yml", "r")
+    # credentials = yaml.load(credential_file.read(), Loader=yaml.FullLoader)
+
+    # Set username and password for SSH sessions to Cisco devices
+    username = credentials["credentials"]["username"]
+    # password = credentials["credentials"]["password"]
+    #
+    parser = argparse.ArgumentParser(description='Run CLI commands to multiple Cisco/Juniper devices in parallel')
+    list_of_vendor = ['cisco','juniper','nokia']
+    parser.add_argument('--vendor', help='cisco,juniper,nokia', required=True)
+
+    vendor = vars(parser.parse_args())['vendor']
+    # print(vendor)
+    # return
+    try:
+        password = getpass.getpass(prompt='Enter password to log in to devices: ', stream=None)
+    except Exception as e:
+        print(traceback.format_exc())
+        return
+
+    seed_file = open("seedFile.yml", "r")
+    seed = yaml.load(seed_file.read(), Loader=yaml.FullLoader)
+
+    devices = seed
+
+    prompt = sdn_cli_prompt_new(devices, username, password, vendor)
+    prompt.cmdloop()
+
+
+if __name__ == '__main__':
+    main()
